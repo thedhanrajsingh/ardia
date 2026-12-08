@@ -3031,7 +3031,8 @@ impl TextInput {
         } else {
             delta.x.abs() > delta.y.abs()
         };
-        let Some(limit) = self.line_scroll_limit().filter(|_| takes) else {
+        let moves = delta != Point::default();
+        let Some(limit) = self.line_scroll_limit().filter(|_| takes && moves) else {
             return;
         };
         cx.stop_propagation();
@@ -3957,6 +3958,12 @@ impl Element for InputLine {
         let focus = self.input.read(cx).focus.clone();
         if self.input.read(cx).dragging {
             let input = self.input.clone();
+            window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
+                if phase.capture() {
+                    input.update(cx, |input, _| input.end_drag());
+                }
+            });
+            let input = self.input.clone();
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                 if !phase.bubble() {
                     return;
@@ -4777,11 +4784,7 @@ mod tests {
                 .w(px(FIELD_WIDTH))
                 .h(px(FIELD_HEIGHT))
                 .flex()
-                .on_scroll(move |event, _, _| {
-                    if event.delta.pixel_delta(gpui::px(1.)) != Point::default() {
-                        behind.set(behind.get() + 1);
-                    }
-                })
+                .on_scroll(move |_, _, _| behind.set(behind.get() + 1))
                 .child(self.input.clone())
         }
     }
@@ -4817,11 +4820,15 @@ mod tests {
 
         swipe_gesture(cx, center, &[(1., 8.), (4., 3.), (1., 8.)]);
         assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end);
-        assert_eq!(behind.get(), 3);
+        assert_eq!(behind.get(), 4);
 
         swipe_gesture(cx, center, &[(8., 1.), (3., 4.), (0., 2.), (8., 1.)]);
         assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end - px(19.));
-        assert_eq!(behind.get(), 3);
+        assert_eq!(
+            behind.get(),
+            5,
+            "only the motionless lift reaches the view behind"
+        );
     }
 
     #[gpui::test]
@@ -4834,7 +4841,7 @@ mod tests {
 
         swipe_gesture(cx, center, &[(8., 1.), (8., 1.)]);
         assert_eq!(input.read_with(cx, |i, _| i.scroll), px(0.));
-        assert_eq!(behind.get(), 2);
+        assert_eq!(behind.get(), 3);
     }
 
     #[gpui::test]
@@ -4856,6 +4863,30 @@ mod tests {
         assert_eq!(input.read_with(cx, |i, _| i.selection()), 0..0);
 
         cx.simulate_mouse_move(point(bounds.right() + px(40.), y), MouseButton::Left, none);
+        hold_for_ticks(cx, 10);
+        assert_eq!(input.read_with(cx, |i, _| i.selection()), 0..0);
+        assert_eq!(input.read_with(cx, |i, _| i.scroll), px(0.));
+    }
+
+    #[gpui::test]
+    #[cfg(target_os = "macos")]
+    fn a_new_press_elsewhere_ends_a_drag_whose_release_was_lost(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx, false);
+        cx.simulate_input(LONG_LINE);
+        input.update(cx, |i, cx| i.move_to(0, cx));
+        cx.run_until_parked();
+        let bounds = field_bounds(&input, cx);
+        let y = bounds.center().y;
+        let none = gpui::Modifiers::none();
+
+        cx.simulate_mouse_down(point(bounds.left() + px(1.), y), MouseButton::Left, none);
+        cx.run_until_parked();
+        let elsewhere = point(bounds.right() + px(40.), y);
+        cx.simulate_mouse_down(elsewhere, MouseButton::Left, none);
+        cx.run_until_parked();
+        assert!(!input.read_with(cx, |i, _| i.dragging));
+
+        cx.simulate_mouse_move(elsewhere + point(px(20.), px(0.)), MouseButton::Left, none);
         hold_for_ticks(cx, 10);
         assert_eq!(input.read_with(cx, |i, _| i.selection()), 0..0);
         assert_eq!(input.read_with(cx, |i, _| i.scroll), px(0.));
