@@ -15,10 +15,10 @@ use gpui::{
     A11ySubtreeBuilder, App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, ExternalItems, FocusHandle,
     Focusable, FontWeight, GlobalElementId, Hsla, InspectorElementId, IntoElement, KeyBinding,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, OngoingScroll, PaintQuad,
-    Pixels, Point, Render, Role, ScrollEvent, ShapedLine, SharedString, Style, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, WrappedLine, accesskit, actions, div, fill, hsla,
-    point, prelude::*, relative, size,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    Render, Role, ScrollEvent, ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WrappedLine, accesskit, actions, div, fill, hsla, point, prelude::*,
+    relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -421,7 +421,7 @@ pub struct TextInput {
     free_scroll: bool,
     drag_pointer: Option<Point<Pixels>>,
     edge_scrolling: bool,
-    swipe_axis: OngoingScroll,
+    swipe: SwipeClaim,
     words: Option<std::sync::Arc<dyn editing::TextFieldServices>>,
     max_len: Option<usize>,
     refused_long: bool,
@@ -434,6 +434,59 @@ struct TextDrag {
     pressed_at: Point<Pixels>,
     click_index: usize,
     dragging: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SwipeClaim {
+    Unseen,
+    Starting,
+    Owned { sideways: bool, lifted: bool },
+}
+
+impl SwipeClaim {
+    fn next(self, event: &ScrollEvent, delta: Point<Pixels>) -> (Self, bool) {
+        let sideways = delta.x.abs() > delta.y.abs();
+        let momentum = event.momentum_phase != gpui::ScrollPhase::None;
+        let phased = momentum || event.gesture_phase != gpui::ScrollPhase::None;
+        let claim = match self {
+            _ if event.touch_phase == gpui::TouchPhase::Started => Self::Starting,
+            Self::Owned { lifted: true, .. } if !momentum => Self::Unseen,
+            claim => claim,
+        };
+        let claim = match claim {
+            Self::Starting if delta != Point::default() => Self::Owned {
+                sideways,
+                lifted: false,
+            },
+            claim => claim,
+        };
+        let takes = match claim {
+            Self::Owned { sideways, .. } => sideways,
+            Self::Starting => false,
+            Self::Unseen => !phased && sideways,
+        };
+        let ended = matches!(
+            event.touch_phase,
+            gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled
+        ) || matches!(
+            event.gesture_phase,
+            gpui::ScrollPhase::Ended | gpui::ScrollPhase::Cancelled
+        );
+        let momentum_over = matches!(
+            event.momentum_phase,
+            gpui::ScrollPhase::Ended | gpui::ScrollPhase::Cancelled
+        );
+        let claim = match claim {
+            _ if momentum_over => Self::Unseen,
+            Self::Owned { sideways, .. } if ended => Self::Owned {
+                sideways,
+                lifted: true,
+            },
+            Self::Starting if ended => Self::Unseen,
+            claim => claim,
+        };
+        (claim, takes)
+    }
 }
 
 const TEXT_DRAG_SLOP: f32 = 3.0;
@@ -877,7 +930,7 @@ impl TextInput {
             free_scroll: false,
             drag_pointer: None,
             edge_scrolling: false,
-            swipe_axis: OngoingScroll::default(),
+            swipe: SwipeClaim::Unseen,
             words: TextServices::get(cx),
             max_len: None,
             refused_long: false,
@@ -2624,9 +2677,13 @@ impl TextInput {
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.dragging = false;
-        self.drag_pointer = None;
+        let selecting = self.dragging;
+        self.end_drag();
         let Some(drag) = self.text_drag.take() else {
+            let released_at = self.drag_index(event.position);
+            if selecting && released_at != self.cursor() {
+                self.select_to(released_at, cx);
+            }
             return;
         };
         self.drop_caret = None;
@@ -2963,21 +3020,22 @@ impl TextInput {
     }
 
     fn scroll_line(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
-        let (Some(bounds), Some(limit)) = (self.bounds, self.line_scroll_limit()) else {
-            self.swipe_axis = OngoingScroll::default();
+        let Some(bounds) = self.bounds else {
             return;
         };
-        let raw = event.delta.pixel_delta(bounds.size.height);
-        let mut locked = raw;
-        if event.delta.precise() {
-            self.swipe_axis.filter(&mut locked, event.touch_phase);
-        }
-        let vertical_held_back = locked.y == px(0.) && raw.y != px(0.);
-        if !vertical_held_back && locked.x.abs() <= locked.y.abs() {
+        let delta = event.delta.pixel_delta(bounds.size.height);
+        let takes = if event.delta.precise() {
+            let (swipe, takes) = self.swipe.next(event, delta);
+            self.swipe = swipe;
+            takes
+        } else {
+            delta.x.abs() > delta.y.abs()
+        };
+        let Some(limit) = self.line_scroll_limit().filter(|_| takes) else {
             return;
-        }
+        };
         cx.stop_propagation();
-        let next = (self.scroll - locked.x).clamp(px(0.), limit);
+        let next = (self.scroll - delta.x).clamp(px(0.), limit);
         if next != self.scroll {
             self.scroll = next;
             self.free_scroll = true;
@@ -2986,34 +3044,36 @@ impl TextInput {
         }
     }
 
-    fn drag_select_to(
-        &mut self,
-        position: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn drag_index(&self, position: Point<Pixels>) -> usize {
         let Some(bounds) = self.bounds else {
-            self.select_to(self.index_for_position(position), cx);
+            return self.index_for_position(position);
+        };
+        let last_row_y = (bounds.bottom() - px(1.)).max(bounds.top());
+        let y = if self.wraps() {
+            position.y.clamp(bounds.top(), last_row_y)
+        } else {
+            position.y
+        };
+        self.index_for_position(point(position.x.clamp(bounds.left(), bounds.right()), y))
+    }
+
+    fn end_drag(&mut self) {
+        self.dragging = false;
+        self.drag_pointer = None;
+    }
+
+    fn drag_select_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.select_to(self.drag_index(position), cx);
+        let Some(bounds) = self.bounds.filter(|_| !self.wraps()) else {
             return;
         };
-        if self.wraps() {
-            let last_row_y = (bounds.bottom() - px(1.)).max(bounds.top());
-            let inside = point(
-                position.x.clamp(bounds.left(), bounds.right()),
-                position.y.clamp(bounds.top(), last_row_y),
-            );
-            self.select_to(self.index_for_position(inside), cx);
-            return;
-        }
         self.drag_pointer = Some(position);
-        let inside = point(position.x.clamp(bounds.left(), bounds.right()), position.y);
-        self.select_to(self.index_for_position(inside), cx);
         let step = edge_scroll_step(position.x, bounds.left(), bounds.right());
         if self.edge_scrolling || !self.can_edge_scroll(step) {
             return;
         }
         self.edge_scrolling = true;
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(EDGE_SCROLL_TICK).await;
                 let more = this
@@ -3897,14 +3957,20 @@ impl Element for InputLine {
         let focus = self.input.read(cx).focus.clone();
         if self.input.read(cx).dragging {
             let input = self.input.clone();
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                if phase.bubble() && event.pressed_button == Some(MouseButton::Left) {
-                    input.update(cx, |input, cx| {
-                        if input.dragging {
-                            input.drag_select_to(event.position, window, cx);
-                        }
-                    });
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if !phase.bubble() {
+                    return;
                 }
+                input.update(cx, |input, cx| {
+                    if !input.dragging {
+                        return;
+                    }
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        input.drag_select_to(event.position, cx);
+                    } else {
+                        input.end_drag();
+                    }
+                });
             });
         }
         window.handle_input(
@@ -4773,6 +4839,48 @@ mod tests {
 
     #[gpui::test]
     #[cfg(target_os = "macos")]
+    fn a_lost_mouse_up_ends_the_window_wide_drag(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx, false);
+        cx.simulate_input(LONG_LINE);
+        input.update(cx, |i, cx| i.move_to(0, cx));
+        cx.run_until_parked();
+        let bounds = field_bounds(&input, cx);
+        let y = bounds.center().y;
+        let none = gpui::Modifiers::none();
+
+        cx.simulate_mouse_down(point(bounds.left() + px(1.), y), MouseButton::Left, none);
+        cx.run_until_parked();
+        cx.simulate_mouse_move(point(bounds.right() + px(40.), y), None, none);
+        cx.run_until_parked();
+        assert!(!input.read_with(cx, |i, _| i.dragging));
+        assert_eq!(input.read_with(cx, |i, _| i.selection()), 0..0);
+
+        cx.simulate_mouse_move(point(bounds.right() + px(40.), y), MouseButton::Left, none);
+        hold_for_ticks(cx, 10);
+        assert_eq!(input.read_with(cx, |i, _| i.selection()), 0..0);
+        assert_eq!(input.read_with(cx, |i, _| i.scroll), px(0.));
+    }
+
+    #[gpui::test]
+    #[cfg(target_os = "macos")]
+    fn releasing_a_drag_selects_up_to_where_the_button_came_up(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx, false);
+        cx.simulate_input("abcdef");
+        input.update(cx, |i, cx| i.move_to(0, cx));
+        cx.run_until_parked();
+        let bounds = field_bounds(&input, cx);
+        let y = bounds.center().y;
+        let none = gpui::Modifiers::none();
+
+        cx.simulate_mouse_down(point(bounds.left() + px(1.), y), MouseButton::Left, none);
+        cx.simulate_mouse_up(point(bounds.right() + px(40.), y), MouseButton::Left, none);
+        cx.run_until_parked();
+        assert_eq!(input.read_with(cx, |i, _| i.selection()), 0..6);
+        assert!(!input.read_with(cx, |i, _| i.dragging));
+    }
+
+    #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn dragging_past_an_edge_the_text_cannot_scroll_toward_starts_no_timer(
         cx: &mut TestAppContext,
     ) {
@@ -4923,6 +5031,90 @@ mod tests {
         assert_eq!(input.read_with(cx, |i, _| i.selection()), 0..4);
         assert_eq!(input.read_with(cx, |i, _| i.scroll_y), px(0.));
         cx.simulate_mouse_up(bounds.origin, MouseButton::Left, none);
+    }
+
+    fn swipe_event(
+        touch_phase: gpui::TouchPhase,
+        gesture_phase: gpui::ScrollPhase,
+        momentum_phase: gpui::ScrollPhase,
+        x: f32,
+        y: f32,
+    ) -> ScrollEvent {
+        ScrollEvent {
+            delta: gpui::ScrollDelta::Pixels(point(gpui::px(x), gpui::px(y))),
+            touch_phase,
+            gesture_phase,
+            momentum_phase,
+            ..ScrollEvent::default()
+        }
+    }
+
+    fn claims(events: &[ScrollEvent]) -> Vec<bool> {
+        let mut claim = SwipeClaim::Unseen;
+        events
+            .iter()
+            .map(|event| {
+                let delta = event.delta.pixel_delta(gpui::px(1.));
+                let (next, takes) = claim.next(event, delta);
+                claim = next;
+                takes
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_swipe_is_claimed_by_the_axis_it_started_on_and_keeps_its_momentum() {
+        use gpui::ScrollPhase::{Began, Changed, Ended, MayBegin, None as Off};
+        use gpui::TouchPhase::{Ended as Lift, Moved, Started};
+        let sideways = [
+            swipe_event(Started, MayBegin, Off, 0., 0.),
+            swipe_event(Started, Began, Off, -8., -1.),
+            swipe_event(Moved, Changed, Off, -3., -4.),
+            swipe_event(Moved, Changed, Off, 0., -2.),
+            swipe_event(Lift, Ended, Off, 0., 0.),
+            swipe_event(Moved, Off, Began, -6., -1.),
+            swipe_event(Moved, Off, Changed, -2., -2.),
+            swipe_event(Moved, Off, Ended, 0., 0.),
+        ];
+        assert_eq!(
+            claims(&sideways),
+            [false, true, true, true, true, true, true, true]
+        );
+        let upright = [
+            swipe_event(Started, Began, Off, -1., -8.),
+            swipe_event(Moved, Changed, Off, -9., -3.),
+            swipe_event(Lift, Ended, Off, 0., 0.),
+            swipe_event(Moved, Off, Began, -6., -1.),
+        ];
+        assert_eq!(claims(&upright), [false, false, false, false]);
+    }
+
+    #[test]
+    fn a_swipe_that_began_elsewhere_is_never_claimed_midway() {
+        use gpui::ScrollPhase::{Began, Changed, Ended, None as Off};
+        use gpui::TouchPhase::{Ended as Lift, Moved, Started};
+        assert_eq!(
+            claims(&[
+                swipe_event(Moved, Changed, Off, -8., -1.),
+                swipe_event(Moved, Off, Changed, -8., -1.),
+            ]),
+            [false, false]
+        );
+        assert_eq!(
+            claims(&[
+                swipe_event(Started, Began, Off, -8., -1.),
+                swipe_event(Lift, Ended, Off, 0., 0.),
+                swipe_event(Moved, Changed, Off, -8., -1.),
+            ]),
+            [true, true, false]
+        );
+        assert_eq!(
+            claims(&[
+                swipe_event(Moved, Off, Off, -8., -1.),
+                swipe_event(Moved, Off, Off, -1., -8.),
+            ]),
+            [true, false]
+        );
     }
 
     #[test]
