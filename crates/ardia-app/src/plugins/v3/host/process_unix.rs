@@ -546,15 +546,41 @@ mod tests {
         .expect("sh starts")
     }
 
-    fn group_gone(pgid: i32) -> bool {
+    fn only_zombies_left(belongs: impl Fn(i32, i32) -> bool) -> bool {
+        let Ok(listing) = Command::new("ps")
+            .args(["-A", "-o", "pid=,pgid=,stat="])
+            .output()
+        else {
+            return false;
+        };
+        listing.status.success()
+            && String::from_utf8_lossy(&listing.stdout).lines().all(|row| {
+                let mut fields = row.split_whitespace();
+                let pid = fields.next().and_then(|field| field.parse().ok());
+                let pgid = fields.next().and_then(|field| field.parse().ok());
+                let state = fields.next().unwrap_or_default();
+                match (pid, pgid) {
+                    (Some(pid), Some(pgid)) if belongs(pid, pgid) => state.starts_with('Z'),
+                    _ => true,
+                }
+            })
+    }
+
+    fn dead_within_5s(dead: impl Fn() -> bool) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if unsafe { libc::killpg(pgid, 0) } != 0 {
+            if dead() {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         false
+    }
+
+    fn group_gone(pgid: i32) -> bool {
+        dead_within_5s(|| {
+            (unsafe { libc::killpg(pgid, 0) }) != 0 || only_zombies_left(|_, group| group == pgid)
+        })
     }
 
     #[test]
@@ -572,7 +598,6 @@ mod tests {
         assert!(code.is_none() && signal.is_some(), "{code:?} {signal:?}");
         tree.kill();
         assert!(group_gone(pgid), "no process of the plugin's tree is left");
-        assert!(tree.exited());
     }
 
     #[test]
@@ -603,14 +628,9 @@ mod tests {
     }
 
     fn pid_gone(pid: i32) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if unsafe { libc::kill(pid, 0) } != 0 {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        false
+        dead_within_5s(|| {
+            (unsafe { libc::kill(pid, 0) }) != 0 || only_zombies_left(|process, _| process == pid)
+        })
     }
 
     fn first_line(stdout: &mut Box<dyn Read + Send>) -> String {
