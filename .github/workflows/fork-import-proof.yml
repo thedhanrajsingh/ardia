@@ -1,0 +1,46 @@
+name: Fork import proof
+on:
+  push:
+    branches: [ci/fork-import-proof]
+  workflow_dispatch:
+jobs:
+  proof:
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [after, before]
+    name: import_run tests (${{ matrix.side }} the fix)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Undo the fix, keep the test
+        if: matrix.side == 'before'
+        run: |
+          sed -i 's/wants(plan, kind) && (profile.kinds.is_empty() || profile.kinds.iter().any(|k| k == kind))/{ let _ = profile; wants(plan, kind) }/' crates/ardia-app/src/import_run.rs
+          git diff --stat
+          git diff | grep -q "let _ = profile"
+      - name: Format
+        if: matrix.side == 'after'
+        run: cargo fmt -p ardia-app --check
+      - name: Clippy
+        if: matrix.side == 'after'
+        run: cargo clippy --locked --no-deps -p ardia-app --all-targets -- -D warnings
+      - name: import_run tests
+        run: cargo test --locked -p ardia-app --lib import_run::tests 2>&1 | tee "$RUNNER_TEMP/tests.log"; exit ${PIPESTATUS[0]}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: import-run-tests-${{ matrix.side }}
+          path: ${{ runner.temp }}/tests.log
