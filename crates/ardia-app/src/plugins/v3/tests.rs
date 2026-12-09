@@ -261,14 +261,7 @@ fn manifest(id: &str, caps: Value) -> Value {
 
 #[cfg(unix)]
 fn group_gone(pgid: i32) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if unsafe { libc::killpg(pgid, 0) } != 0 {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    false
+    crate::plugins::test_processes::group_gone_within(pgid, Duration::from_secs(10))
 }
 
 #[test]
