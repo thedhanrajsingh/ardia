@@ -26,8 +26,8 @@
 #                    removed when it ends; a run left behind by a dropped connection keeps going and is swept after a day.
 #                    Its gpui-checks.sh runs aren't recorded for the push guard.
 #   --artifact PATH  a repository-relative file or folder the command makes; a CI run sends it back to the same path
-#                    when it passes, a --host run (rsync) whatever its status; target/… is read from that slot's
-#                    CARGO_TARGET_DIR only when the command passes and wrote it.
+#                    when it passes, a --host run (rsync) whatever its status if the command made or changed it;
+#                    target/… is read from that slot's CARGO_TARGET_DIR only when the command passes and wrote it.
 #   --timeout SECS   how long to wait for the CI or --host run (default 5400). Run this with run_in_background.
 # The wait reads this Mac's shared CI status cache (scripts/agent/ci-status), so it costs no GitHub calls of its own;
 # only when the cache can't answer does it ask GitHub, after 60 s and then every 30 s (AC_RUN_FIRST_POLL, AC_RUN_POLL):
@@ -61,7 +61,10 @@ while [[ $# -gt 0 && "$1" != "--" ]]; do
     --wait | --as | --artifact | --runner | --timeout | --host)
       [[ $# -ge 2 ]] || { say "$1 needs a value"; usage; }
       case "$1" in
-        --host) host=$2 ;;
+        --host)
+          [[ -n "$2" ]] || { say "--host needs a host name"; usage; }
+          host=$2
+          ;;
         --wait) wait=$2 ;;
         --as) as=$2 ;;
         --artifact) artifact=$2 ;;
@@ -286,12 +289,17 @@ for path in ${untracked[@]+"${untracked[@]}"}; do
   GIT_INDEX_FILE="$index" git add -- "$path" >/dev/null 2>&1
 done
 for path in ${skipped[@]+"${skipped[@]}"}; do say "left out of the snapshot: $path"; done
-tree=$(GIT_INDEX_FILE="$index" git write-tree) || { say "couldn't snapshot the working tree"; exit 75; }
-head=$(git rev-parse HEAD)
+snapshot_failed() {
+  [[ $mode == auto ]] && ci_or_wait_here
+  say "$1${blocked:+; $blocked}"
+  exit 75
+}
+tree=$(GIT_INDEX_FILE="$index" git write-tree) || snapshot_failed "couldn't snapshot the working tree"
+head=$(git rev-parse -q --verify 'HEAD^{commit}') || snapshot_failed "another Mac or CI needs a commit to snapshot on"
 if [[ "$tree" == "$(git rev-parse 'HEAD^{tree}')" ]]; then
   commit=$head
 else
-  commit=$(git -c user.name=agent-check -c user.email=agent-check@users.noreply.github.com commit-tree "$tree" -p "$head" -m "agent-check snapshot of $(git rev-parse --short HEAD) with local changes") || exit 75
+  commit=$(git -c user.name=agent-check -c user.email=agent-check@users.noreply.github.com commit-tree "$tree" -p "$head" -m "agent-check snapshot of ${head:0:12} with local changes") || snapshot_failed "couldn't commit the snapshot"
 fi
 
 who=$(printf '%s' "${as:-agent}" | tr -c 'A-Za-z0-9._-' - | cut -c1-24)
@@ -299,10 +307,33 @@ nonce="$who-$(date +%s)-$RANDOM"
 ssh_options=(-T -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
 remote_repo=${AC_RUN_REMOTE_REPO:-ardia}
 remote_run=".cache/ardia-agent-run/$nonce"
+this_mac=""
+this_mac_names() {
+  local name
+  printf '%s\n' localhost "$(hostname 2>/dev/null)" "$(hostname -s 2>/dev/null)"
+  name=$(scutil --get LocalHostName 2>/dev/null) && printf '%s.local\n' "$name"
+  ifconfig 2>/dev/null | awk '$1 == "inet" || $1 == "inet6" { sub(/^addr:/, "", $2); sub(/[%\/].*/, "", $2); print $2 }'
+}
+addresses_of() {
+  case $1 in
+    *:* | *[!0-9.]*) ;;
+    *) return 0 ;;
+  esac
+  if command -v dscacheutil >/dev/null 2>&1; then
+    dscacheutil -q host -a name "$1" 2>/dev/null | awk '$1 == "ip_address:" || $1 == "ipv6_address:" { print $2 }'
+  elif command -v getent >/dev/null 2>&1; then
+    getent ahosts "$1" 2>/dev/null | awk '{ print $1 }'
+  fi
+}
 is_this_mac() {
-  local address
-  address=$(ssh -G "$1" 2>/dev/null | awk '$1 == "hostname" { print $2 }')
-  [[ -n "$address" ]] && ifconfig 2>/dev/null | grep -qwF "inet $address"
+  local name identity
+  name=$(ssh -G "$1" 2>/dev/null | awk '$1 == "hostname" { print tolower($2) }')
+  [[ -n "$name" ]] || return 1
+  [[ -n "$this_mac" ]] || this_mac=$(this_mac_names | tr '[:upper:]' '[:lower:]')
+  for identity in "$name" $(addresses_of "$name"); do
+    grep -qxF -- "$identity" <<<"$this_mac" && return 0
+  done
+  return 1
 }
 least_loaded_mac() {
   local candidates=() name picked
@@ -352,12 +383,17 @@ lane=()
 [ "$check" = 1 ] && lane=(--check)
 eval "set -- $command_line"
 set -m
-AC_LOCKED_STARTED="$run/started" scripts/agent/locked cargo ${lane[@]+"${lane[@]}"} --wait "$wait" ${as:+--as "$as"} -- \
-  bash "$run/in-slot" "$@" &
-echo $! >"$run/pid"
-wait $!
-status=$?
-if [ -n "$artifact" ] && { [ -e "$run/tree/$artifact" ] || [ -L "$run/tree/$artifact" ]; }; then
+if [ -e "$run/stop" ]; then
+  status=143
+else
+  AC_LOCKED_STARTED="$run/started" scripts/agent/locked cargo ${lane[@]+"${lane[@]}"} --wait "$wait" ${as:+--as "$as"} -- \
+    bash "$run/in-slot" "$@" &
+  echo $! >"$run/pid"
+  wait $!
+  status=$?
+fi
+if [ -n "$artifact" ] && { [ -e "$run/tree/$artifact" ] || [ -L "$run/tree/$artifact" ]; } &&
+  [ -n "$(git -C "$run/tree" status --porcelain --ignored --untracked-files=all -- "$artifact" 2>/dev/null)" ]; then
   mkdir -p "$run/artifact/$(dirname "$artifact")" && mv "$run/tree/$artifact" "$run/artifact/$artifact"
 fi
 cd "$run" || exit 1
@@ -373,7 +409,7 @@ status=$?
 case $artifact in
   target/?*)
     built="$CARGO_TARGET_DIR/${artifact#target/}"
-    if [ "$status" = 0 ] && [ ! -e "$run/tree/$artifact" ] && [ -n "$(find "$built" -newer "$run/began" 2>/dev/null | head -n 1)" ]; then
+    if [ "$status" = 0 ] && [ ! -e "$run/tree/$artifact" ] && [ -n "$(find "$built" -newer "$run/began" 2>/dev/null | awk 'NR == 1')" ]; then
       mkdir -p "$run/artifact/$(dirname "$artifact")" && cp -RP "$built" "$run/artifact/$artifact"
     fi
     ;;
@@ -391,17 +427,14 @@ SLOT
   shown_out=0
   shown_err=0
   pump() {
-    local size
-    size=$(wc -c <"$run/out" | tr -d ' ')
-    if [ "$size" -gt "$shown_out" ]; then
-      tail -c +$((shown_out + 1)) "$run/out" | head -c $((size - shown_out))
-      shown_out=$size
-    fi
-    size=$(wc -c <"$run/err" | tr -d ' ')
-    if [ "$size" -gt "$shown_err" ]; then
-      tail -c +$((shown_err + 1)) "$run/err" | head -c $((size - shown_err)) >&2
-      shown_err=$size
-    fi
+    local got
+    tail -c +$((shown_out + 1)) "$run/out" >"$run/chunk"
+    got=$(wc -c <"$run/chunk" | tr -d ' ')
+    [ "$got" -gt 0 ] && cat "$run/chunk" && shown_out=$((shown_out + got))
+    tail -c +$((shown_err + 1)) "$run/err" >"$run/chunk"
+    got=$(wc -c <"$run/chunk" | tr -d ' ')
+    [ "$got" -gt 0 ] && cat "$run/chunk" >&2 && shown_err=$((shown_err + got))
+    rm -f "$run/chunk"
   }
   end=$((SECONDS + timeout))
   while [ ! -e "$run/status" ] && [ "$SECONDS" -lt "$end" ]; do
@@ -410,11 +443,12 @@ SLOT
     sleep 1
   done
   pump
+  exit 0
 } </dev/null
 REMOTE
 }
 remote_finish() {
-  printf 'run=%q artifact=%q\n' "$remote_run" "$artifact"
+  printf 'run=%q artifact=%q keep=%q\n' "$remote_run" "$artifact" "$1"
   cat <<'REMOTE'
 run=$HOME/$run
 if [ ! -d "$run" ]; then
@@ -427,7 +461,7 @@ else
   fetch=none
   if [ -n "$artifact" ] && { [ -e "$run/artifact/$artifact" ] || [ -L "$run/artifact/$artifact" ]; }; then fetch=artifact; fi
   echo "done $(cat "$run/status") $started $fetch"
-  [ "$fetch" = none ] && rm -rf "$run"
+  [ "$fetch" = none ] && [ "$keep" = 0 ] && rm -rf "$run"
 fi
 REMOTE
 }
@@ -448,13 +482,13 @@ if mkdir "$run" 2>/dev/null; then
 fi
 : >"$run/stop"
 tries=0
-while [ ! -s "$run/pid" ] && [ ! -e "$run/status" ] && [ "$tries" -lt 30 ]; do
-  sleep 0.5
-  tries=$((tries + 1))
-done
-pid=$(cat "$run/pid" 2>/dev/null) && kill -TERM -- "-$pid" 2>/dev/null
-tries=0
-while [ -d "$run" ] && [ ! -e "$run/status" ] && [ "$tries" -lt 40 ]; do
+stopped=""
+while [ -d "$run" ] && [ ! -e "$run/status" ] && [ "$tries" -lt 70 ]; do
+  pid=$(cat "$run/pid" 2>/dev/null)
+  if [ -n "$pid" ] && [ "$pid" != "$stopped" ]; then
+    kill -TERM -- "-$pid" 2>/dev/null
+    stopped=$pid
+  fi
   sleep 0.5
   tries=$((tries + 1))
 done
@@ -481,7 +515,9 @@ run_on_host() {
   wait "$stream"
   local streamed=$?
   trap - INT TERM HUP
-  reply=$(remote_finish | ssh "${ssh_options[@]}" "$target" bash -s 2>/dev/null)
+  local keep=0
+  ((streamed == 0)) || keep=1
+  reply=$(remote_finish "$keep" | ssh "${ssh_options[@]}" "$target" bash -s 2>/dev/null)
   read -r state code started fetch <<<"$reply"
   case "$state" in
     done)
@@ -518,13 +554,14 @@ run_on_host() {
     into=$(dirname "$top/$artifact")
     if mkdir -p "$into" && rsync -a -e "ssh ${ssh_options[*]}" "$target:$remote_run/artifact/$artifact" "$into/"; then
       say "artifact in $top/$artifact"
-      ssh "${ssh_options[@]}" "$target" "rm -rf $remote_run" </dev/null
+      ((keep == 1)) || ssh "${ssh_options[@]}" "$target" "rm -rf $remote_run" </dev/null
     else
       say "couldn't copy the artifact back; it is in $target:$remote_run/artifact/$artifact"
     fi
   elif [[ -n "$artifact" ]]; then
     say "the command made no $artifact on $target"
   fi
+  ((keep == 1)) && say "the connection to $target dropped before all of its output came back; it is in $target:$remote_run/out and err"
   [[ "$(basename "${2:-}")" == gpui-checks.sh ]] && say "a run on another Mac isn't recorded for the push guard"
   exit "$code"
 }

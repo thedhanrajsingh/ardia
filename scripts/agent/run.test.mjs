@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -68,7 +68,8 @@ echo "$*" >> "${sshLog}"
 while [ $# -gt 0 ]; do
   case "$1" in
     -G)
-      case " $FAKE_SSH_SELF " in *" $2 "*) echo "hostname 127.0.0.1" ;; *) echo "hostname 203.0.113.9" ;; esac
+      for pair in $FAKE_SSH_HOSTNAMES; do [ "\${pair%%=*}" = "$2" ] && { echo "hostname \${pair#*=}"; exit 0; }; done
+      echo "hostname 203.0.113.9"
       exit 0
       ;;
     -o | -p | -l | -i | -F) shift 2 ;;
@@ -81,10 +82,23 @@ shift
 case " $FAKE_SSH_DOWN " in *" $target "*) echo "ssh: connect to host $target port 22: Connection refused" >&2; exit 255 ;; esac
 case "$*" in git-*) ;; *) case " $FAKE_SSH_DROP " in *" $target "*) echo "Connection to $target closed by remote host." >&2; exit 255 ;; esac ;; esac
 [ -d "${remotes}/$target" ] || { echo "ssh: Could not resolve hostname $target" >&2; exit 255; }
-cd "${remotes}/$target" && HOME="${remotes}/$target" PATH="\${FAKE_REMOTE_PATH:+$FAKE_REMOTE_PATH:}$(git --exec-path):$PATH" exec bash -c "$*"
+cd "${remotes}/$target" || exit 255
+export HOME="${remotes}/$target" PATH="\${FAKE_REMOTE_PATH:+$FAKE_REMOTE_PATH:}$(git --exec-path):$PATH"
+case " $FAKE_SSH_CUT_STREAM " in
+  *" $target "*)
+    if [ "$*" = "bash -s" ]; then
+      script=$(cat)
+      case $script in *"nohup bash"*) bash -c "$script" >/dev/null 2>&1; exit 255 ;; esac
+      exec bash -c "$script"
+    fi
+    ;;
+esac
+exec bash -c "$*"
 `,
 );
 chmodSync(join(bin, "ssh"), 0o755);
+writeFileSync(join(bin, "ifconfig"), `#!/bin/sh\nprintf 'lo0: flags=8049<UP,LOOPBACK>\\n\\tinet 127.0.0.1 netmask 0xff000000\\n\\tinet6 ::1 prefixlen 128\\nen0: flags=8863<UP>\\n\\tinet 192.0.2.5 netmask 0xffffff00\\n'\n`);
+chmodSync(join(bin, "ifconfig"), 0o755);
 writeFileSync(join(bin, "pmset"), `#!/bin/sh\necho "Now drawing from '$FAKE_POWER'"\n`);
 chmodSync(join(bin, "pmset"), 0o755);
 
@@ -260,6 +274,7 @@ test("stopping a --host run stops the command on that Mac, even right as it star
     child.kill("SIGTERM");
     assert.equal(await exited, 143, `${label}: ${stderr}`);
     assert.match(stderr, /stopping it on mini9/, label);
+    if (label === "once the command runs") assert.equal(existsSync(marker), true, "the running command got the stop signal");
     const left = remoteLeftovers(home);
     assert.equal(left.worktrees, 1, label);
     assert.equal(left.refs, "", label);
@@ -288,6 +303,47 @@ test("--host says so when the other Mac can't check the snapshot out", { skip: !
   rmSync(join(home, ".cache", "ardia-agent-run"), { recursive: true, force: true });
 });
 
+test("--host never sends back a file the command left as the snapshot had it", { skip: !canLock && "needs lockf or flock" }, () => {
+  const home = remoteMac("mini9");
+  git("add", "notes.txt");
+  git("commit", "-q", "-m", "notes");
+  writeFileSync(join(repo, "notes.txt"), "edited while it runs\n");
+  try {
+    const result = spawnSync(runScript, ["--host", "mini9", "--artifact", "notes.txt", "--", "cat", "notes.txt"], { cwd: repo, env: env(), encoding: "utf8", timeout: 60_000 });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /the command made no notes\.txt on mini9/);
+    assert.equal(readFileSync(join(repo, "notes.txt"), "utf8"), "edited while it runs\n");
+    const changed = spawnSync(runScript, ["--host", "mini9", "--artifact", "notes.txt", "--", "bash", "-c", "echo rewritten > notes.txt"], { cwd: repo, env: env(), encoding: "utf8", timeout: 60_000 });
+    assert.equal(changed.status, 0, changed.stderr);
+    assert.equal(readFileSync(join(repo, "notes.txt"), "utf8"), "rewritten\n", "a file the command changed comes back");
+    assert.deepEqual(remoteLeftovers(home), { worktrees: 1, refs: "", runs: "" });
+  } finally {
+    git("reset", "-q", "--soft", "HEAD~1");
+    git("restore", "--staged", "notes.txt");
+  }
+});
+
+test("a dropped stream keeps the run's output on the other Mac and says where", { skip: !canLock && "needs lockf or flock" }, () => {
+  const home = remoteMac("mini9");
+  const result = spawnSync(runScript, ["--host", "mini9", "--", "bash", "-c", "echo LATE-LINE"], { cwd: repo, env: env({ FAKE_SSH_CUT_STREAM: "mini9" }), encoding: "utf8", timeout: 60_000 });
+  assert.equal(result.status, 0, result.stderr);
+  const where = result.stderr.match(/dropped before all of its output came back; it is in mini9:(\S+)\/out and err/);
+  assert.ok(where, result.stderr);
+  assert.equal(readFileSync(join(home, where[1], "out"), "utf8"), "LATE-LINE\n");
+  rmSync(join(home, ".cache", "ardia-agent-run"), { recursive: true, force: true });
+});
+
+test("an auto run in a checkout with no commit yet still waits for a slot here when gh isn't signed in", { skip: !canLock && "needs lockf or flock" }, () => {
+  const unborn = join(scratch, "unborn");
+  mkdirSync(unborn, { recursive: true });
+  execFileSync("git", ["init", "-q", unborn]);
+  writeFileSync(join(unborn, "file.txt"), "x\n");
+  const result = spawnSync(runScript, ["--", "echo", "RAN-UNBORN"], { cwd: unborn, env: env({ FAKE_POWER: "Battery Power", AC_RUN_HOSTS: "mini9", FAKE_PICK: "mini9" }), encoding: "utf8", timeout: 60_000 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /waiting for a slot here instead/);
+  assert.match(result.stdout, /RAN-UNBORN/);
+});
+
 test("--artifact under target/ comes back from the slot's CARGO_TARGET_DIR on another Mac", { skip: !canLock && "needs lockf or flock" }, () => {
   const home = remoteMac("mini9");
   rmSync(join(repo, "target", "app"), { recursive: true, force: true });
@@ -311,20 +367,20 @@ test("--artifact under target/ comes back from the slot's CARGO_TARGET_DIR on an
 });
 
 test("--host refuses an option-like host, a non-Mac runner, and --local or --ci beside it", () => {
-  for (const args of [["--host", "-oProxyCommand=touch /tmp/x"], ["--host", "mini9", "--runner", "ubuntu"], ["--host", "mini9", "--ci"], ["--local", "--host", "mini9"]]) {
+  for (const args of [["--host", ""], ["--host", "-oProxyCommand=touch /tmp/x"], ["--host", "mini9", "--runner", "ubuntu"], ["--host", "mini9", "--ci"], ["--local", "--host", "mini9"]]) {
     const result = spawnSync(runScript, [...args, "--", "true"], { cwd: repo, env: env(), encoding: "utf8", timeout: 30_000 });
     assert.equal(result.status, 64, `${JSON.stringify(args)}: ${result.stderr}`);
     assert.match(result.stderr, /--host /);
   }
 });
 
-test("a blocked Mac tries the least loaded other Mac, leaving itself out, before CI", { skip: !canLock && "needs lockf or flock" }, () => {
+test("a blocked Mac tries the least loaded other Mac, leaving itself out by address, name or localhost, before CI", { skip: !canLock && "needs lockf or flock" }, () => {
   const home = remoteMac("mini9");
   const ghBefore = logSize(ghLog);
   const pickBefore = logSize(pickLog);
   const result = spawnSync(runScript, ["--", "echo", "RAN-REMOTE"], {
     cwd: repo,
-    env: env({ FAKE_POWER: "Battery Power", FAKE_GH_SIGNED_IN: "1", FAKE_GH_CONCLUSION: "success", AC_RUN_HOSTS: "selfmac mini9", FAKE_SSH_SELF: "selfmac", FAKE_PICK: "mini9" }),
+    env: env({ FAKE_POWER: "Battery Power", FAKE_GH_SIGNED_IN: "1", FAKE_GH_CONCLUSION: "success", AC_RUN_HOSTS: "selfmac selfloop selfname mini9", FAKE_SSH_HOSTNAMES: `selfmac=192.0.2.5 selfloop=localhost selfname=${hostname().toUpperCase()}`, FAKE_PICK: "mini9" }),
     encoding: "utf8",
     timeout: 60_000,
   });
@@ -373,25 +429,30 @@ test("with no gh sign-in, a Mac that can't take it leaves the command waiting fo
 test("when the other Mac's cargo slots stay busy too it goes to CI, and cleans up there", { skip: !canLock && "needs lockf or flock" }, async () => {
   const home = remoteMac("mini9");
   const ready = join(scratch, "remote-busy-ready");
-  const holder = spawn(join(repo, "scripts", "agent", "locked"), ["cargo", "--wait", "10", "--", "bash", "-c", `touch "${ready}"; sleep 6`], { env: env(), stdio: "ignore" });
+  const release = join(scratch, "remote-busy-release");
+  const holder = spawn(join(repo, "scripts", "agent", "locked"), ["cargo", "--wait", "10", "--", "bash", "-c", `touch "${ready}"; for _ in $(seq 1 1200); do [ -e "${release}" ] && exit 0; sleep 0.1; done`], { env: env(), stdio: "ignore" });
   const exited = new Promise((resolve) => holder.once("exit", resolve));
-  const deadline = Date.now() + 10_000;
-  while (!existsSync(ready) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
-  assert.equal(existsSync(ready), true);
-  const ghBefore = logSize(ghLog);
-  const result = spawnSync(runScript, ["--wait", "1", "--", "echo", "SHOULD-NOT-RUN-REMOTELY"], {
-    cwd: repo,
-    env: env({ FAKE_GH_SIGNED_IN: "1", FAKE_GH_CONCLUSION: "success", AC_RUN_HOSTS: "mini9", FAKE_PICK: "mini9" }),
-    encoding: "utf8",
-    timeout: 60_000,
-  });
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stderr, /every cargo slot here stayed busy for 1s; trying mini9/);
-  assert.match(result.stderr, /every cargo slot on mini9 stayed busy for 1s; sending it to CI/);
-  assert.doesNotMatch(result.stdout, /SHOULD-NOT-RUN-REMOTELY/);
-  assert.match(logTail(ghLog, ghBefore), /dispatches/);
-  assert.deepEqual(remoteLeftovers(home), { worktrees: 1, refs: "", runs: "" });
-  await exited;
+  try {
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(ready) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(existsSync(ready), true);
+    const ghBefore = logSize(ghLog);
+    const result = spawnSync(runScript, ["--wait", "1", "--", "echo", "SHOULD-NOT-RUN-REMOTELY"], {
+      cwd: repo,
+      env: env({ FAKE_GH_SIGNED_IN: "1", FAKE_GH_CONCLUSION: "success", AC_RUN_HOSTS: "mini9", FAKE_PICK: "mini9" }),
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /every cargo slot here stayed busy for 1s; trying mini9/);
+    assert.match(result.stderr, /every cargo slot on mini9 stayed busy for 1s; sending it to CI/);
+    assert.doesNotMatch(result.stdout, /SHOULD-NOT-RUN-REMOTELY/);
+    assert.match(logTail(ghLog, ghBefore), /dispatches/);
+    assert.deepEqual(remoteLeftovers(home), { worktrees: 1, refs: "", runs: "" });
+  } finally {
+    writeFileSync(release, "");
+    await exited;
+  }
 });
 
 test("a Linux run and the push guard's gpui-checks runs never go to another Mac", { skip: !canLock && "needs lockf or flock" }, () => {
