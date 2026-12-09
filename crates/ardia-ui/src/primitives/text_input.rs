@@ -452,7 +452,13 @@ enum SwipeClaim {
 }
 
 impl SwipeClaim {
-    fn next(self, event: &ScrollEvent, delta: Point<Pixels>, phased_device: bool) -> (Self, bool) {
+    fn next(
+        self,
+        event: &ScrollEvent,
+        delta: Point<Pixels>,
+        wants: bool,
+        phased_device: bool,
+    ) -> (Self, bool) {
         use gpui::ScrollPhase;
         let momentum = event.momentum_phase != ScrollPhase::None;
         let coasting_starts = event.momentum_phase == ScrollPhase::Began;
@@ -478,7 +484,7 @@ impl SwipeClaim {
         };
         let claim = match claim {
             Self::Starting if delta != Point::default() => Self::Owned {
-                sideways: delta.x.abs() > delta.y.abs(),
+                sideways: wants,
                 stage: SwipeStage::Touching,
             },
             claim => claim,
@@ -501,7 +507,7 @@ impl SwipeClaim {
             && match claim {
                 Self::Owned { sideways, .. } => sideways,
                 Self::Starting => false,
-                Self::Unseen => !phased && delta.x.abs() > delta.y.abs(),
+                Self::Unseen => !phased && wants,
             };
         let claim = match claim {
             _ if coasted => Self::Unseen,
@@ -3052,18 +3058,23 @@ impl TextInput {
             return;
         };
         let delta = event.delta.pixel_delta(bounds.size.height);
+        let limit = self.line_scroll_limit();
+        let can_move = limit.is_some_and(|limit| {
+            (delta.x > px(0.) && self.scroll > px(0.)) || (delta.x < px(0.) && self.scroll < limit)
+        });
+        let wants = can_move && delta.x.abs() > delta.y.abs();
         let takes = if event.delta.precise() {
             self.phased_device |= event.touch_phase == gpui::TouchPhase::Started;
             if self.swipe_was_interrupted(event) {
                 self.swipe = SwipeClaim::Unseen;
             }
-            let (swipe, takes) = self.swipe.next(event, delta, self.phased_device);
+            let (swipe, takes) = self.swipe.next(event, delta, wants, self.phased_device);
             self.swipe = swipe;
             takes
         } else {
-            delta.x.abs() > delta.y.abs()
+            wants
         };
-        let Some(limit) = self.line_scroll_limit().filter(|_| takes) else {
+        let Some(limit) = limit.filter(|_| takes) else {
             return;
         };
         cx.stop_propagation();
@@ -4878,6 +4889,36 @@ mod tests {
 
     #[gpui::test]
     #[cfg(target_os = "macos")]
+    fn a_swipe_the_text_cannot_follow_latches_onto_the_view_behind(cx: &mut TestAppContext) {
+        let (input, behind, cx) = swipe_host(cx);
+        let at_end = input.read_with(cx, |i, _| i.scroll);
+        let center = field_bounds(&input, cx).center();
+        let notch = |cx: &mut VisualTestContext| {
+            cx.simulate_event(ScrollEvent {
+                position: center,
+                delta: gpui::ScrollDelta::Lines(point(-1., 0.)),
+                ..ScrollEvent::default()
+            });
+            cx.run_until_parked();
+        };
+
+        swipe_gesture(cx, center, &[(-8., 1.), (12., 1.), (12., 1.)]);
+        assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end);
+        assert_eq!(behind.get(), 4);
+
+        swipe(cx, center, 8., 1.);
+        assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end - px(8.));
+        assert_eq!(behind.get(), 5);
+        notch(cx);
+        assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end);
+        assert_eq!(behind.get(), 5);
+        notch(cx);
+        assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end);
+        assert_eq!(behind.get(), 6);
+    }
+
+    #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn typing_during_a_fling_lets_the_caret_win_over_the_momentum(cx: &mut TestAppContext) {
         let (input, behind, cx) = swipe_host(cx);
         let at_end = input.read_with(cx, |i, _| i.scroll);
@@ -5161,7 +5202,8 @@ mod tests {
             .map(|event| {
                 phased_device |= event.touch_phase == gpui::TouchPhase::Started;
                 let delta = event.delta.pixel_delta(gpui::px(1.));
-                let (next, takes) = claim.next(event, delta, phased_device);
+                let wants = delta.x.abs() > delta.y.abs();
+                let (next, takes) = claim.next(event, delta, wants, phased_device);
                 claim = next;
                 takes
             })
