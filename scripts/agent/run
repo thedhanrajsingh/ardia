@@ -336,7 +336,7 @@ addresses_of() {
   done
   kill "$pid" 2>/dev/null
   wait "$pid" 2>/dev/null
-  awk '$1 == "ip_address:" || $1 == "ipv6_address:" { print $2; next } NF > 1 && $1 ~ /^[0-9A-Fa-f:.]+$/ { print $1 }' "$resolved"
+  awk '$1 == "ip_address:" || $1 == "ipv6_address:" { address = $2 } NF > 1 && $1 ~ /^[0-9A-Fa-f:.]+(%.*)?$/ { address = $1 } address != "" { sub(/%.*/, "", address); print tolower(address); address = "" }' "$resolved"
   rm -f "$resolved"
 }
 is_this_mac() {
@@ -372,7 +372,7 @@ remote_start() {
   run=$HOME/$run
   mkdir -p "${run%/*}" || exit 1
   mkdir "$run" || exit 1
-  find "${run%/*}" -mindepth 1 -maxdepth 1 -type d -mtime +1 ! -path "$run" 2>/dev/null | while read -r old; do
+  find "${run%/*}" -mindepth 1 -maxdepth 1 -type d -mtime +0 ! -path "$run" 2>/dev/null | while read -r old; do
     [ -d "$old/tree" ] && git -C "$repo" worktree remove --force "$old/tree" >/dev/null 2>&1
     rm -rf "$old"
   done
@@ -443,12 +443,14 @@ SLOT
   shown_err=0
   pump() {
     local got
-    tail -c +$((shown_out + 1)) "$run/out" >"$run/chunk"
-    got=$(wc -c <"$run/chunk" | tr -d ' ')
-    [ "$got" -gt 0 ] && cat "$run/chunk" && shown_out=$((shown_out + got))
-    tail -c +$((shown_err + 1)) "$run/err" >"$run/chunk"
-    got=$(wc -c <"$run/chunk" | tr -d ' ')
-    [ "$got" -gt 0 ] && cat "$run/chunk" >&2 && shown_err=$((shown_err + got))
+    if tail -c +$((shown_out + 1)) "$run/out" >"$run/chunk" 2>/dev/null && [ -s "$run/chunk" ]; then
+      got=$(wc -c <"$run/chunk" | tr -d ' ')
+      cat "$run/chunk" && shown_out=$((shown_out + got))
+    fi
+    if tail -c +$((shown_err + 1)) "$run/err" >"$run/chunk" 2>/dev/null && [ -s "$run/chunk" ]; then
+      got=$(wc -c <"$run/chunk" | tr -d ' ')
+      cat "$run/chunk" >&2 && shown_err=$((shown_err + got))
+    fi
     rm -f "$run/chunk"
   }
   end=$((SECONDS + timeout))
