@@ -40,6 +40,7 @@
   - Run detached on remote builders (`nohup ... > log 2>&1 < /dev/null &`) so SSH disconnect never orphans `lockf`.
   - Stop a seemingly dead background job by task ID before starting a replacement — it may just be queued on a lock and will later edit the tree underneath you. Never put tree edits (`patch`, `cp`, `sed`) inside a job queued behind a lock.
   - Record and kill only your own PIDs (the opt-in `scripts/agent/guard-kill` blocks `pkill` by pattern).
+- **Another Mac before CI**: `scripts/agent/run --host mini2 -- <command>` runs the working tree's snapshot on that Mac over SSH (pushed straight to its `~/ardia`, a scratch worktree, `locked cargo`, detached with `nohup`), streams the output back and copies `--artifact` back with `rsync`, with no GitHub calls or Actions minutes. In auto mode a macOS run that can't take a slot here tries the least loaded other Mac from `scripts/agent/pick-host` before CI (`AC_RUN_HOSTS=` skips it). Those runs aren't recorded for the opt-in push guard, so with the guard on, `gpui-checks.sh` runs skip them.
 
 ## Issues, Vouching, PR Media, and Landing
 
