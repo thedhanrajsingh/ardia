@@ -352,6 +352,8 @@ test("--help names every runner", () => {
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /--runner macos\|ubuntu\|windows\|windows-arm/);
   assert.match(result.stdout, /windows-latest \(x64\) or windows-11-arm \(Arm64\)/);
+  assert.match(result.stdout, /--artifact target\/captures -- bash -c/);
+  assert.match(result.stdout, /GPUI_ATTACHED_CAPTURE_DIR="\$\(cygpath -w "\$PWD\/target\/captures"\)" scripts\/gpui-checks\.sh attached/);
 });
 
 const workflowText = readFileSync(join(here, "..", "..", ".github", "workflows", "agent-check.yml"), "utf8");
@@ -391,7 +393,15 @@ test("on Windows the Agent check workflow checks out committed line endings and 
 
 test("on Windows the Agent check workflow uses the MSVC toolchain, lld-link, and gpui.yml's Windows profile", () => {
   const toolchain = stepWith(/^      - name: Toolchain\n/);
-  assert.match(toolchain, /\[\[ "\$host" == \*-pc-windows-msvc \]\]/);
+  const hosts = workflowText.match(/^      AGENT_RUST_HOST: (.+)$/m)[1];
+  assert.match(hosts, /inputs\.runner == 'windows' && 'x86_64-pc-windows-msvc'/);
+  assert.match(hosts, /inputs\.runner == 'windows-arm' && 'aarch64-pc-windows-msvc'/);
+  assert.match(hosts, /\|\| '' \}\}$/, "macOS and Ubuntu keep rustup's own host");
+  assert.match(toolchain, /rustup set default-host "\$AGENT_RUST_HOST"/);
+  assert.ok(toolchain.indexOf("rustup set default-host") < toolchain.indexOf("rustup toolchain install"), "the host is pinned before the toolchain installs");
+  assert.match(toolchain, /static\.rust-lang\.org\/rustup\/dist\/\$AGENT_RUST_HOST\/rustup-init\.exe/, "a missing rustup is installed for the runner's own MSVC host, never sh.rustup.rs's windows-gnu guess");
+  assert.match(toolchain, /--default-host "\$AGENT_RUST_HOST"/);
+  assert.match(toolchain, /\[ "\$host" = "\$AGENT_RUST_HOST" \]/);
   assert.match(toolchain, /CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link/);
   assert.match(toolchain, /CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=lld-link/);
   const gpui = readFileSync(join(here, "..", "..", ".github", "workflows", "gpui.yml"), "utf8");

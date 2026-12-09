@@ -43,6 +43,7 @@ jobs:
       AGENT_NONCE: ${{ inputs.nonce }}
       AGENT_COMMAND: ${{ inputs.command }}
       AGENT_ARTIFACT: ${{ inputs.artifact }}
+      AGENT_RUST_HOST: ${{ inputs.runner == 'windows' && 'x86_64-pc-windows-msvc' || inputs.runner == 'windows-arm' && 'aarch64-pc-windows-msvc' || '' }}
     defaults:
       run:
         shell: bash
@@ -124,6 +125,14 @@ jobs:
         run: .agent-check-tools/scripts/ci/gpui-linux-dev-packages.sh "$RUNNER_TEMP/gpui-apt"
       - name: Toolchain
         run: |
+          if [ "$RUNNER_OS" = Windows ] && ! command -v rustup >/dev/null; then
+            rustup_init="$(cygpath -u "$RUNNER_TEMP")/rustup-init.exe"
+            curl -fsSLo "$rustup_init" "https://static.rust-lang.org/rustup/dist/$AGENT_RUST_HOST/rustup-init.exe"
+            "$rustup_init" -y --profile minimal --default-toolchain none --default-host "$AGENT_RUST_HOST" --no-modify-path
+            cygpath -w "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          if [ -n "$AGENT_RUST_HOST" ]; then rustup set default-host "$AGENT_RUST_HOST"; fi
           command -v rustup >/dev/null || { curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"; }
           rustup toolchain install
           rustup component add clippy rustfmt
@@ -134,7 +143,7 @@ jobs:
           fi
           if [ "$RUNNER_OS" = Windows ]; then
             host=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
-            [[ "$host" == *-pc-windows-msvc ]] || { echo "::error::rustc's host is $host, not an MSVC target"; exit 1; }
+            [ "$host" = "$AGENT_RUST_HOST" ] || { echo "::error::rustc's host is $host, not $AGENT_RUST_HOST"; exit 1; }
             if ! command -v lld-link >/dev/null && [ -x "/c/Program Files/LLVM/bin/lld-link.exe" ]; then
               printf '%s\n' 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH"
               export PATH="/c/Program Files/LLVM/bin:$PATH"

@@ -13,8 +13,10 @@
 # workflow is main's) runs the command from the repository root on a Blacksmith Mac (--runner ubuntu for Linux). That
 # run only reads the GPUI crates cache, never writes one, and deletes the branch when it ends.
 #   --runner windows|windows-arm  run it under Git Bash on GitHub's windows-latest (x64) or windows-11-arm (Arm64) with
-#                    the MSVC Rust toolchain; these always go to CI, e.g. Windows clippy or attached-window captures:
-#                    scripts/agent/run --runner windows -- scripts/gpui-checks.sh --touched clippy test attached
+#                    the MSVC Rust toolchain; these always go to CI. Windows clippy and tests, then attached-window captures:
+#                    scripts/agent/run --runner windows -- scripts/gpui-checks.sh --touched clippy test
+#                    scripts/agent/run --runner windows --artifact target/captures -- bash -c \
+#                      'GPUI_ATTACHED_CAPTURE_DIR="$(cygpath -w "$PWD/target/captures")" scripts/gpui-checks.sh attached'
 #   --local          never go to CI: wait for a slot up to --wait (default 500 with --local).
 #   --ci             go straight to CI.
 #   --artifact PATH  a repository-relative file or folder the command makes; a CI run sends it back to the same path.
