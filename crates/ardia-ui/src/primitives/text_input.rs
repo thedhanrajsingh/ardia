@@ -422,6 +422,7 @@ pub struct TextInput {
     drag_pointer: Option<Point<Pixels>>,
     edge_scrolling: bool,
     swipe: SwipeClaim,
+    phased_device: bool,
     words: Option<std::sync::Arc<dyn editing::TextFieldServices>>,
     max_len: Option<usize>,
     refused_long: bool,
@@ -437,52 +438,78 @@ struct TextDrag {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+enum SwipeStage {
+    Touching,
+    Lifted,
+    Coasting,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum SwipeClaim {
     Unseen,
     Starting,
-    Owned { sideways: bool, lifted: bool },
+    Owned { sideways: bool, stage: SwipeStage },
 }
 
 impl SwipeClaim {
-    fn next(self, event: &ScrollEvent, delta: Point<Pixels>) -> (Self, bool) {
-        let sideways = delta.x.abs() > delta.y.abs();
-        let momentum = event.momentum_phase != gpui::ScrollPhase::None;
-        let phased = momentum || event.gesture_phase != gpui::ScrollPhase::None;
+    fn next(self, event: &ScrollEvent, delta: Point<Pixels>, phased_device: bool) -> (Self, bool) {
+        use gpui::ScrollPhase;
+        let momentum = event.momentum_phase != ScrollPhase::None;
+        let coasting_starts = event.momentum_phase == ScrollPhase::Began;
         let claim = match self {
             _ if event.touch_phase == gpui::TouchPhase::Started => Self::Starting,
-            Self::Owned { lifted: true, .. } if !momentum => Self::Unseen,
+            Self::Owned {
+                stage: SwipeStage::Touching,
+                ..
+            } if !momentum => self,
+            Self::Owned {
+                sideways,
+                stage: SwipeStage::Lifted,
+            } if coasting_starts => Self::Owned {
+                sideways,
+                stage: SwipeStage::Coasting,
+            },
+            Self::Owned {
+                stage: SwipeStage::Coasting,
+                ..
+            } if momentum && !coasting_starts => self,
+            Self::Owned { .. } => Self::Unseen,
             claim => claim,
         };
         let claim = match claim {
             Self::Starting if delta != Point::default() => Self::Owned {
-                sideways,
-                lifted: false,
+                sideways: delta.x.abs() > delta.y.abs(),
+                stage: SwipeStage::Touching,
             },
             claim => claim,
         };
-        let takes = match claim {
-            Self::Owned { sideways, .. } => sideways,
-            Self::Starting => false,
-            Self::Unseen => !phased && sideways,
-        };
-        let ended = matches!(
+        let lifted = matches!(
             event.touch_phase,
             gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled
         ) || matches!(
             event.gesture_phase,
-            gpui::ScrollPhase::Ended | gpui::ScrollPhase::Cancelled
+            ScrollPhase::Ended | ScrollPhase::Cancelled
         );
-        let momentum_over = matches!(
+        let coasted = matches!(
             event.momentum_phase,
-            gpui::ScrollPhase::Ended | gpui::ScrollPhase::Cancelled
+            ScrollPhase::Ended | ScrollPhase::Cancelled
         );
+        let phased = phased_device || momentum || event.gesture_phase != ScrollPhase::None;
+        let takes = !lifted
+            && !coasted
+            && delta != Point::default()
+            && match claim {
+                Self::Owned { sideways, .. } => sideways,
+                Self::Starting => false,
+                Self::Unseen => !phased && delta.x.abs() > delta.y.abs(),
+            };
         let claim = match claim {
-            _ if momentum_over => Self::Unseen,
-            Self::Owned { sideways, .. } if ended => Self::Owned {
+            _ if coasted => Self::Unseen,
+            Self::Owned { sideways, .. } if lifted => Self::Owned {
                 sideways,
-                lifted: true,
+                stage: SwipeStage::Lifted,
             },
-            Self::Starting if ended => Self::Unseen,
+            Self::Starting if lifted => Self::Unseen,
             claim => claim,
         };
         (claim, takes)
@@ -931,6 +958,7 @@ impl TextInput {
             drag_pointer: None,
             edge_scrolling: false,
             swipe: SwipeClaim::Unseen,
+            phased_device: false,
             words: TextServices::get(cx),
             max_len: None,
             refused_long: false,
@@ -3025,14 +3053,17 @@ impl TextInput {
         };
         let delta = event.delta.pixel_delta(bounds.size.height);
         let takes = if event.delta.precise() {
-            let (swipe, takes) = self.swipe.next(event, delta);
+            self.phased_device |= event.touch_phase == gpui::TouchPhase::Started;
+            if self.swipe_was_interrupted(event) {
+                self.swipe = SwipeClaim::Unseen;
+            }
+            let (swipe, takes) = self.swipe.next(event, delta, self.phased_device);
             self.swipe = swipe;
             takes
         } else {
             delta.x.abs() > delta.y.abs()
         };
-        let moves = delta != Point::default();
-        let Some(limit) = self.line_scroll_limit().filter(|_| takes && moves) else {
+        let Some(limit) = self.line_scroll_limit().filter(|_| takes) else {
             return;
         };
         cx.stop_propagation();
@@ -3043,6 +3074,17 @@ impl TextInput {
             self.reveal_caret = false;
             cx.notify();
         }
+    }
+
+    fn swipe_was_interrupted(&self, event: &ScrollEvent) -> bool {
+        let coasting = matches!(
+            self.swipe,
+            SwipeClaim::Owned {
+                stage: SwipeStage::Lifted | SwipeStage::Coasting,
+                ..
+            }
+        );
+        coasting && event.momentum_phase != gpui::ScrollPhase::None && !self.free_scroll
     }
 
     fn drag_index(&self, position: Point<Pixels>) -> usize {
@@ -3063,7 +3105,12 @@ impl TextInput {
         self.drag_pointer = None;
     }
 
-    fn drag_select_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+    fn drag_select_to(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.select_to(self.drag_index(position), cx);
         let Some(bounds) = self.bounds.filter(|_| !self.wraps()) else {
             return;
@@ -3074,26 +3121,28 @@ impl TextInput {
             return;
         }
         self.edge_scrolling = true;
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(EDGE_SCROLL_TICK).await;
                 let more = this
-                    .update(cx, |input, cx| input.edge_scroll_tick(cx))
+                    .update_in(cx, |input, window, cx| input.edge_scroll_tick(window, cx))
                     .unwrap_or(false);
                 if !more {
                     break;
                 }
             }
+            this.update(cx, |input, _| input.edge_scrolling = false)
+                .ok();
         })
         .detach();
     }
 
-    fn edge_scroll_tick(&mut self, cx: &mut Context<Self>) -> bool {
-        let more = self.step_edge_scroll(cx);
-        if !more {
-            self.edge_scrolling = false;
+    fn edge_scroll_tick(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if !self.focus.is_focused(window) {
+            self.end_drag();
+            return false;
         }
-        more
+        self.step_edge_scroll(cx)
     }
 
     fn can_edge_scroll(&self, step: Pixels) -> bool {
@@ -3431,6 +3480,7 @@ impl TextInput {
             self.text_drag = None;
             self.drop_caret = None;
             self.word_granular = false;
+            self.end_drag();
             KillBuffer::end_run(cx);
         }
         self.was_focused = focused;
@@ -3956,30 +4006,25 @@ impl Element for InputLine {
         cx: &mut App,
     ) {
         let focus = self.input.read(cx).focus.clone();
-        if self.input.read(cx).dragging {
-            let input = self.input.clone();
-            window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
-                if phase.capture() {
-                    input.update(cx, |input, _| input.end_drag());
+        let input = self.input.clone();
+        window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
+            if phase.capture() && input.read(cx).dragging {
+                input.update(cx, |input, _| input.end_drag());
+            }
+        });
+        let input = self.input.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if !phase.capture() || !input.read(cx).dragging {
+                return;
+            }
+            input.update(cx, |input, cx| {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    input.drag_select_to(event.position, window, cx);
+                } else {
+                    input.end_drag();
                 }
             });
-            let input = self.input.clone();
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                if !phase.bubble() {
-                    return;
-                }
-                input.update(cx, |input, cx| {
-                    if !input.dragging {
-                        return;
-                    }
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        input.drag_select_to(event.position, cx);
-                    } else {
-                        input.end_drag();
-                    }
-                });
-            });
-        }
+        });
         window.handle_input(
             &focus,
             ElementInputHandler::new(bounds, self.input.clone()),
@@ -4833,6 +4878,34 @@ mod tests {
 
     #[gpui::test]
     #[cfg(target_os = "macos")]
+    fn typing_during_a_fling_lets_the_caret_win_over_the_momentum(cx: &mut TestAppContext) {
+        let (input, behind, cx) = swipe_host(cx);
+        let at_end = input.read_with(cx, |i, _| i.scroll);
+        let center = field_bounds(&input, cx).center();
+        let coast = |phase| ScrollEvent {
+            position: center,
+            delta: gpui::ScrollDelta::Pixels(point(gpui::px(6.), gpui::px(0.))),
+            momentum_phase: phase,
+            ..ScrollEvent::default()
+        };
+
+        swipe_gesture(cx, center, &[(20., 0.)]);
+        cx.simulate_event(coast(gpui::ScrollPhase::Began));
+        cx.run_until_parked();
+        assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end - px(26.));
+        let seen = behind.get();
+
+        cx.simulate_input("!");
+        cx.run_until_parked();
+        let revealed = input.read_with(cx, |i, _| i.scroll);
+        cx.simulate_event(coast(gpui::ScrollPhase::Changed));
+        cx.run_until_parked();
+        assert_eq!(input.read_with(cx, |i, _| i.scroll), revealed);
+        assert_eq!(behind.get(), seen + 1);
+    }
+
+    #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn a_sideways_swipe_over_text_that_fits_reaches_the_view_behind(cx: &mut TestAppContext) {
         let (input, behind, cx) = swipe_host(cx);
         input.update(cx, |i, cx| i.set_text("short", false, cx));
@@ -5082,11 +5155,13 @@ mod tests {
 
     fn claims(events: &[ScrollEvent]) -> Vec<bool> {
         let mut claim = SwipeClaim::Unseen;
+        let mut phased_device = false;
         events
             .iter()
             .map(|event| {
+                phased_device |= event.touch_phase == gpui::TouchPhase::Started;
                 let delta = event.delta.pixel_delta(gpui::px(1.));
-                let (next, takes) = claim.next(event, delta);
+                let (next, takes) = claim.next(event, delta, phased_device);
                 claim = next;
                 takes
             })
@@ -5109,7 +5184,7 @@ mod tests {
         ];
         assert_eq!(
             claims(&sideways),
-            [false, true, true, true, true, true, true, true]
+            [false, true, true, true, false, true, true, false]
         );
         let upright = [
             swipe_event(Started, Began, Off, -1., -8.),
@@ -5137,7 +5212,24 @@ mod tests {
                 swipe_event(Lift, Ended, Off, 0., 0.),
                 swipe_event(Moved, Changed, Off, -8., -1.),
             ]),
-            [true, true, false]
+            [true, false, false]
+        );
+        assert_eq!(
+            claims(&[
+                swipe_event(Started, Began, Off, -8., -1.),
+                swipe_event(Lift, Ended, Off, 0., 0.),
+                swipe_event(Moved, Off, Changed, -8., -1.),
+                swipe_event(Moved, Off, Began, -8., -1.),
+            ]),
+            [true, false, false, false]
+        );
+        assert_eq!(
+            claims(&[
+                swipe_event(Started, Off, Off, -1., -8.),
+                swipe_event(Lift, Off, Off, 0., 0.),
+                swipe_event(Moved, Off, Off, -8., -1.),
+            ]),
+            [false, false, false]
         );
         assert_eq!(
             claims(&[
