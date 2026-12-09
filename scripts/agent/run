@@ -459,8 +459,12 @@ SLOT
     [ "$(ps -o ppid= -p $$ | tr -d ' ')" = 1 ] && exit 0
     sleep 1
   done
+  if [ -e "$run/status" ]; then
+    pump
+    exit 0
+  fi
   pump
-  exit 0
+  exit 124
 } </dev/null
 REMOTE
 }
@@ -578,7 +582,11 @@ run_on_host() {
   elif [[ -n "$artifact" ]]; then
     say "the command made no $artifact on $target"
   fi
-  ((keep == 1)) && say "the connection to $target dropped before all of its output came back; it is in $target:$remote_run/out and err"
+  if ((streamed == 124)); then
+    say "it ended on $target after the ${timeout}s wait, before all of its output came back; it is in $target:$remote_run/out and err"
+  elif ((keep == 1)); then
+    say "the connection to $target dropped before all of its output came back; it is in $target:$remote_run/out and err"
+  fi
   [[ "$(basename "${2:-}")" == gpui-checks.sh ]] && say "a run on another Mac isn't recorded for the push guard"
   exit "$code"
 }

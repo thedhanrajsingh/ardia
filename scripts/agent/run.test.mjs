@@ -93,6 +93,15 @@ case " $FAKE_SSH_CUT_STREAM " in
     fi
     ;;
 esac
+case " $FAKE_SSH_FINISH_LATE " in
+  *" $target "*)
+    if [ "$*" = "bash -s" ]; then
+      script=$(cat)
+      case $script in *"keep="*) for _ in $(seq 1 300); do ls .cache/ardia-agent-run/*/status >/dev/null 2>&1 && break; sleep 0.1; done ;; esac
+      exec bash -c "$script"
+    fi
+    ;;
+esac
 exec bash -c "$*"
 `,
 );
@@ -332,6 +341,17 @@ test("a dropped stream keeps the run's output on the other Mac and says where", 
   const where = result.stderr.match(/dropped before all of its output came back; it is in mini9:(\S+)\/out and err/);
   assert.ok(where, result.stderr);
   assert.equal(readFileSync(join(home, where[1], "out"), "utf8"), "LATE-LINE\n");
+  rmSync(join(home, ".cache", "ardia-agent-run"), { recursive: true, force: true });
+});
+
+test("a run that ends after the --timeout wait keeps the output it never streamed and says where", { skip: !canLock && "needs lockf or flock" }, () => {
+  const home = remoteMac("mini9");
+  const result = spawnSync(runScript, ["--host", "mini9", "--timeout", "0", "--", "bash", "-c", "sleep 1; echo AFTER-THE-WAIT; exit 5"], { cwd: repo, env: env({ FAKE_SSH_FINISH_LATE: "mini9" }), encoding: "utf8", timeout: 60_000 });
+  assert.equal(result.status, 5, result.stderr);
+  assert.doesNotMatch(result.stdout, /AFTER-THE-WAIT/);
+  const where = result.stderr.match(/it ended on mini9 after the 0s wait, before all of its output came back; it is in mini9:(\S+)\/out and err/);
+  assert.ok(where, result.stderr);
+  assert.equal(readFileSync(join(home, where[1], "out"), "utf8"), "AFTER-THE-WAIT\n");
   rmSync(join(home, ".cache", "ardia-agent-run"), { recursive: true, force: true });
 });
 
