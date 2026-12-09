@@ -329,6 +329,23 @@ for (const runner of ["windows", "windows-arm"]) {
   });
 }
 
+test("a passing Windows gpui-checks run isn't recorded for the push guard; a macos one still is", () => {
+  const record = join(git("rev-parse", "--path-format=absolute", "--git-dir"), "gpui-checks-ci");
+  const recorded = () => (existsSync(record) ? readFileSync(record, "utf8") : "");
+  for (const runner of ["windows", "windows-arm"]) {
+    const before = recorded();
+    const { result, dispatch } = ciDispatch(["--runner", runner, "--", "scripts/gpui-checks.sh", "--crates", "ardia-ui", "fmt", "clippy"]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(dispatch, new RegExp(`inputs\\[runner\\]=${runner} `));
+    assert.match(result.stderr, new RegExp(`a --runner ${runner} run isn't recorded for the push guard`));
+    assert.equal(recorded(), before, `${runner} adds nothing to gpui-checks-ci`);
+  }
+  const before = recorded();
+  const mac = ciDispatch(["--ci", "--", "scripts/gpui-checks.sh", "--crates", "ardia-ui", "fmt", "clippy"]);
+  assert.equal(mac.result.status, 0, mac.result.stderr);
+  assert.match(recorded().slice(before.length), /^run 5150/m);
+});
+
 test("--runner keeps macos as the default and ubuntu as a choice", () => {
   const byDefault = ciDispatch(["--ci", "--", "true"]);
   assert.equal(byDefault.result.status, 0, byDefault.result.stderr);
