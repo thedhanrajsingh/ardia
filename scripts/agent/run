@@ -1,8 +1,8 @@
 #!/bin/bash
 # Runs a build, test, check or lint now: in a free cargo slot on this Mac, or else on CI. It never waits on a busy Mac.
 #
-#   scripts/agent/run [--check] [--wait SECS] [--as WHO] [--local | --ci] [--artifact PATH] [--runner macos|ubuntu]
-#                     [--timeout SECS] -- <command> [args…]
+#   scripts/agent/run [--check] [--wait SECS] [--as WHO] [--local | --ci] [--artifact PATH]
+#                     [--runner macos|ubuntu|windows|windows-arm] [--timeout SECS] -- <command> [args…]
 #   scripts/agent/run -h | --help
 #
 # Local first: the command runs under `scripts/agent/locked cargo` (--check for fmt, clippy and test runs before a push)
@@ -12,6 +12,9 @@
 # agent-check/<nonce>, and the Agent check workflow (.github/workflows/agent-check.yml, dispatched on main so the
 # workflow is main's) runs the command from the repository root on a Blacksmith Mac (--runner ubuntu for Linux). That
 # run only reads the GPUI crates cache, never writes one, and deletes the branch when it ends.
+#   --runner windows|windows-arm  run it under Git Bash on GitHub's windows-latest (x64) or windows-11-arm (Arm64) with
+#                    the MSVC Rust toolchain; these always go to CI, e.g. Windows clippy or attached-window captures:
+#                    scripts/agent/run --runner windows -- scripts/gpui-checks.sh --touched clippy test attached
 #   --local          never go to CI: wait for a slot up to --wait (default 500 with --local).
 #   --ci             go straight to CI.
 #   --artifact PATH  a repository-relative file or folder the command makes; a CI run sends it back to the same path.
@@ -63,7 +66,14 @@ done
 [[ $# -gt 0 ]] || usage
 [[ -z "$wait" ]] && { [[ $mode == local ]] && wait=500 || wait=60; }
 [[ "$wait$timeout" =~ ^[0-9]+$ ]] || { say "--wait and --timeout take whole numbers"; usage; }
-[[ $runner == macos || $runner == ubuntu ]] || { say "--runner is macos or ubuntu"; usage; }
+case $runner in
+  macos | ubuntu) ;;
+  windows | windows-arm)
+    [[ $mode == local ]] && { say "--runner $runner runs only on CI, so it can't take --local"; usage; }
+    mode=ci
+    ;;
+  *) say "--runner is macos, ubuntu, windows or windows-arm"; usage ;;
+esac
 if [[ -n "$artifact" && ( "$artifact" == /* || "$artifact" == *..* ) ]]; then
   say "--artifact takes a path inside the repository"
   usage
@@ -74,6 +84,7 @@ free_gb() { df -Pk "${CARGO_TARGET_DIR:-$PWD}" 2>/dev/null | awk 'NR == 2 { prin
 
 blocked=""
 [[ $mode == ci ]] && blocked="--ci"
+[[ $runner == windows* ]] && blocked="--runner $runner"
 if [[ $mode == auto ]]; then
   if on_battery; then
     blocked="this Mac is on battery"
